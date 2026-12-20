@@ -3,7 +3,7 @@ var __name = (target, value) => __defProp(target, "name", { value, configurable:
 
 // _worker.js
 import { connect } from "cloudflare:sockets";
-var proxyIP = "";
+var DEFAULT_PROXY_TARGET = "38.60.193.247:13300";
 var DNS_SERVER_ADDRESS = "8.8.8.8";
 var DNS_SERVER_PORT = 53;
 var WS_READY_STATE_OPEN = 1;
@@ -36,13 +36,9 @@ var worker_default = {
       const url = new URL(request.url);
       const upgradeHeader = request.headers.get("Upgrade");
       if (upgradeHeader === "websocket") {
-        const proxyMatch = url.pathname.match(/^\/(.+[:=-]\d+)$/);
-        if (proxyMatch) {
-          proxyIP = proxyMatch[1];
-          return await websocketHandler(request);
-        } else if (url.pathname === "/default" || url.pathname === "/" || url.pathname === "") {
-          proxyIP = "38.60.193.247:13300";
-          return await websocketHandler(request);
+        const proxyTarget = resolveProxyTarget(url.pathname);
+        if (proxyTarget) {
+          return await websocketHandler(request, proxyTarget);
         }
       }
       const targetReverseProxy = env.REVERSE_PROXY_TARGET || "example.com";
@@ -57,7 +53,7 @@ var worker_default = {
     }
   }
 };
-async function websocketHandler(request) {
+async function websocketHandler(request, proxyTarget = DEFAULT_PROXY_TARGET) {
   const webSocketPair = new WebSocketPair();
   const [client, webSocket] = Object.values(webSocketPair);
   webSocket.accept();
@@ -72,10 +68,37 @@ async function websocketHandler(request) {
     earlyDataHeader,
     log
   );
-  let remoteSocketWrapper = {
-    value: null
+  const remoteSocketWrapper = {
+    value: null,
+    writer: null,
+    pendingChunks: [],
+    isConnecting: false
   };
   let isDNS = false;
+  let flushingPendingChunks = false;
+  const resetRemoteState = /* @__PURE__ */ __name(() => {
+    remoteSocketWrapper.isConnecting = false;
+    remoteSocketWrapper.pendingChunks.length = 0;
+    releaseSocketWriter(remoteSocketWrapper);
+    remoteSocketWrapper.value = null;
+  }, "resetRemoteState");
+  const flushPendingClientChunks = /* @__PURE__ */ __name(async () => {
+    if (flushingPendingChunks || !remoteSocketWrapper.writer || remoteSocketWrapper.pendingChunks.length === 0) {
+      return;
+    }
+    flushingPendingChunks = true;
+    try {
+      while (remoteSocketWrapper.pendingChunks.length > 0 && remoteSocketWrapper.writer) {
+        const queuedChunk = remoteSocketWrapper.pendingChunks.shift();
+        if (!queuedChunk) {
+          break;
+        }
+        await remoteSocketWrapper.writer.write(queuedChunk);
+      }
+    } finally {
+      flushingPendingChunks = false;
+    }
+  }, "flushPendingClientChunks");
   readableWebSocketStream.pipeTo(
     new WritableStream({
       async write(chunk, controller) {
@@ -89,10 +112,12 @@ async function websocketHandler(request) {
             log
           );
         }
-        if (remoteSocketWrapper.value) {
-          const writer = remoteSocketWrapper.value.writable.getWriter();
-          await writer.write(chunk);
-          writer.releaseLock();
+        if (remoteSocketWrapper.writer) {
+          await remoteSocketWrapper.writer.write(chunk);
+          return;
+        }
+        if (remoteSocketWrapper.isConnecting) {
+          remoteSocketWrapper.pendingChunks.push(chunk);
           return;
         }
         const protocol = await protocolSniffer(chunk);
@@ -124,6 +149,7 @@ async function websocketHandler(request) {
             log
           );
         }
+        remoteSocketWrapper.isConnecting = true;
         handleTCPOutBound(
           remoteSocketWrapper,
           protocolHeader.addressRemote,
@@ -131,18 +157,27 @@ async function websocketHandler(request) {
           protocolHeader.rawClientData,
           webSocket,
           protocolHeader.version,
-          log
-        );
+          log,
+          flushPendingClientChunks,
+          proxyTarget
+        ).catch((error) => {
+          log("handleTCPOutBound error", error);
+          resetRemoteState();
+          safeCloseWebSocket(webSocket);
+        });
       },
       close() {
         log(`readableWebSocketStream is close`);
+        resetRemoteState();
       },
       abort(reason) {
         log(`readableWebSocketStream is abort`, JSON.stringify(reason));
+        resetRemoteState();
       }
     })
   ).catch((err) => {
     log("readableWebSocketStream pipeTo error", err);
+    resetRemoteState();
   });
   return new Response(null, {
     status: 101,
@@ -158,35 +193,61 @@ async function protocolSniffer(buffer) {
   return "Unknown";
 }
 __name(protocolSniffer, "protocolSniffer");
-async function handleTCPOutBound(remoteSocket, addressRemote, portRemote, rawClientData, webSocket, responseHeader, log) {
+async function handleTCPOutBound(remoteSocket, addressRemote, portRemote, rawClientData, webSocket, responseHeader, log, flushClientQueue, proxyTarget) {
+  remoteSocket.isConnecting = true;
+  const fallbackTarget = parseProxyAddress(proxyTarget);
   async function connectAndWrite(address, port) {
-    const tcpSocket2 = connect({
-      hostname: address,
-      port
-    });
-    remoteSocket.value = tcpSocket2;
-    log(`connected to ${address}:${port}`);
-    const writer = tcpSocket2.writable.getWriter();
-    await writer.write(rawClientData);
-    writer.releaseLock();
-    return tcpSocket2;
+    try {
+      const tcpSocket2 = connect({
+        hostname: address,
+        port
+      });
+      remoteSocket.value = tcpSocket2;
+      releaseSocketWriter(remoteSocket);
+      remoteSocket.writer = tcpSocket2.writable.getWriter();
+      remoteSocket.isConnecting = false;
+      log(`connected to ${address}:${port}`);
+      await remoteSocket.writer.write(rawClientData);
+      await flushClientQueue();
+      return tcpSocket2;
+    } catch (error) {
+      remoteSocket.isConnecting = false;
+      remoteSocket.value = null;
+      releaseSocketWriter(remoteSocket);
+      throw error;
+    }
   }
   __name(connectAndWrite, "connectAndWrite");
-  async function retry() {
-    const tcpSocket2 = await connectAndWrite(
-      proxyIP.split(/[:=-]/)[0] || addressRemote,
-      proxyIP.split(/[:=-]/)[1] || portRemote
+  const connectWithRetry = /* @__PURE__ */ __name(async (targetHost, targetPort, retryCallback, closeOnExit) => {
+    const tcpSocket = await connectAndWrite(targetHost, targetPort);
+    if (closeOnExit) {
+      tcpSocket.closed.catch((error) => {
+        console.log("retry tcpSocket closed error", error);
+      }).finally(() => {
+        safeCloseWebSocket(webSocket);
+      });
+    }
+    remoteSocketToWS(remoteSocket, webSocket, responseHeader, retryCallback, log);
+  }, "connectWithRetry");
+  const retry = fallbackTarget ? /* @__PURE__ */ __name(async () => {
+    remoteSocket.isConnecting = true;
+    await connectWithRetry(
+      fallbackTarget.host || addressRemote,
+      fallbackTarget.port || portRemote,
+      null,
+      true
     );
-    tcpSocket2.closed.catch((error) => {
-      console.log("retry tcpSocket closed error", error);
-    }).finally(() => {
+  }, "retry") : null;
+  try {
+    await connectWithRetry(addressRemote, portRemote, retry, false);
+  } catch (error) {
+    log(`handleTCPOutBound connect error`, error);
+    if (retry) {
+      await retry();
+    } else {
       safeCloseWebSocket(webSocket);
-    });
-    remoteSocketToWS(tcpSocket2, webSocket, responseHeader, null, log);
+    }
   }
-  __name(retry, "retry");
-  const tcpSocket = await connectAndWrite(addressRemote, portRemote);
-  remoteSocketToWS(tcpSocket, webSocket, responseHeader, retry, log);
 }
 __name(handleTCPOutBound, "handleTCPOutBound");
 async function handleUDPOutbound(targetAddress, targetPort, udpChunk, webSocket, responseHeader, log) {
@@ -344,13 +405,16 @@ function parseVlessHeader(buffer) {
   };
 }
 __name(parseVlessHeader, "parseVlessHeader");
-async function remoteSocketToWS(remoteSocket, webSocket, responseHeader, retry, log) {
+async function remoteSocketToWS(remoteSocketWrapper, webSocket, responseHeader, retry, log) {
+  const remoteSocket = remoteSocketWrapper.value;
+  if (!remoteSocket) {
+    log("remoteSocketToWS called without active socket");
+    return;
+  }
   let header = responseHeader;
   let hasIncomingData = false;
   await remoteSocket.readable.pipeTo(
     new WritableStream({
-      start() {
-      },
       async write(chunk, controller) {
         hasIncomingData = true;
         if (webSocket.readyState !== WS_READY_STATE_OPEN) {
@@ -367,21 +431,73 @@ async function remoteSocketToWS(remoteSocket, webSocket, responseHeader, retry, 
         log(
           `remoteConnection!.readable is close with hasIncomingData is ${hasIncomingData}`
         );
+        releaseSocketWriter(remoteSocketWrapper);
+        remoteSocketWrapper.value = null;
       },
       abort(reason) {
         console.error(`remoteConnection!.readable abort`, reason);
+        releaseSocketWriter(remoteSocketWrapper);
+        remoteSocketWrapper.value = null;
       }
     })
   ).catch((error) => {
     console.error(`remoteSocketToWS has exception `, error.stack || error);
+    releaseSocketWriter(remoteSocketWrapper);
+    remoteSocketWrapper.value = null;
     safeCloseWebSocket(webSocket);
   });
   if (hasIncomingData === false && retry) {
     log(`retry`);
+    remoteSocketWrapper.isConnecting = true;
     retry();
   }
 }
 __name(remoteSocketToWS, "remoteSocketToWS");
+function releaseSocketWriter(wrapper) {
+  if (!wrapper || !wrapper.writer) {
+    return;
+  }
+  try {
+    wrapper.writer.releaseLock();
+  } catch (error) {
+    console.error("releaseSocketWriter error", error);
+  }
+  wrapper.writer = null;
+}
+__name(releaseSocketWriter, "releaseSocketWriter");
+function resolveProxyTarget(pathname) {
+  if (!pathname || pathname === "/" || pathname === "") {
+    return DEFAULT_PROXY_TARGET;
+  }
+  if (pathname === "/default") {
+    return DEFAULT_PROXY_TARGET;
+  }
+  const proxyMatch = pathname.match(/^\/(.+[:=-]\d+)$/);
+  if (proxyMatch) {
+    return proxyMatch[1];
+  }
+  return null;
+}
+__name(resolveProxyTarget, "resolveProxyTarget");
+function parseProxyAddress(address) {
+  if (!address) {
+    return null;
+  }
+  const match = address.match(/^(.*)[:=-](\d+)$/);
+  if (!match) {
+    return null;
+  }
+  const host = match[1];
+  const port = Number(match[2]);
+  if (!host || Number.isNaN(port)) {
+    return null;
+  }
+  return {
+    host,
+    port
+  };
+}
+__name(parseProxyAddress, "parseProxyAddress");
 function safeCloseWebSocket(socket) {
   try {
     if (socket.readyState === WS_READY_STATE_OPEN || socket.readyState === WS_READY_STATE_CLOSING) {
