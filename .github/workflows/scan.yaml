@@ -8,13 +8,15 @@ on:
 jobs:
   scanner:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     concurrency:
       group: proxy-scan
 
     steps:
       - uses: actions/checkout@v3
         with:
-          token: ${{ secrets.GIT_TOKEN }}
+          token: ${{ secrets.GIT_TOKEN || github.token }}
       - name: Use Bun
         uses: oven-sh/setup-bun@v2
       - name: Start Scan
